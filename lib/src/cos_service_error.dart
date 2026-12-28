@@ -20,3 +20,16 @@ class CosServiceError extends Error {
   String toString() =>
       '{ statusCode:$statusCode, method:$method, code:$code, errorMsg:$errorMsg, resource:$resource, requestId:$requestId, traceId:$traceId }';
 }
+
+/// 服务端返回的下载范围或本地断点不匹配，调用方可重新发起完整下载
+class CosDownloadRangeException implements Exception {
+  final int? statusCode;
+  final String? range;
+  final String message;
+
+  const CosDownloadRangeException(this.statusCode, this.range, this.message);
+
+  @override
+  String toString() =>
+      'CosDownloadRangeException($statusCode, Range: $range): $message';
+}

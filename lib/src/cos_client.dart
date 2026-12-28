@@ -8,7 +8,7 @@ import 'package:xml/xml.dart';
 
 import 'cos_auth.dart';
 import 'cos_headers.dart';
-import 'cos_response.dart';
+import 'cos_response.dart' hide Headers;
 import 'cos_service_error.dart';
 import 'logger.dart';
 import 'types.dart';
@@ -175,35 +175,16 @@ class CosClient {
     bool? persistentConnection,
     CancelToken? cancelToken,
   }) async {
-    headers ??= {};
-    Map<String, String?> finalHeaders = {};
-    Map<String, String?> params = {};
-    for (var key in headers.keys) {
-      if (key.startsWith('response')) {
-        params[key] = headers[key];
-      } else {
-        finalHeaders[key] = headers[key];
-      }
-    }
-    if (finalHeaders.containsKey('versionId')) {
-      params['versionId'] = versionId ?? finalHeaders['versionId'];
-      finalHeaders.remove('versionId');
-    } else {
-      if (null != versionId && versionId.isNotEmpty) {
-        params['versionId'] = versionId;
-      }
-    }
-    headers = finalHeaders;
-    var url = cosConfig.url(bucket: bucket, path: objectKey, sRegion: region);
-    var res = await _sendRequest(
-        method: 'GET',
-        headers: headers,
-        url: url,
-        key: objectKey,
-        responseType: ResponseType.bytes,
-        onReceiveProgress: onReceiveProgress,
-        persistentConnection: persistentConnection,
-        cancelToken: cancelToken);
+    final res = await _getObject(
+      bucket: bucket,
+      objectKey: objectKey,
+      region: region,
+      versionId: versionId,
+      headers: headers,
+      onReceiveProgress: onReceiveProgress,
+      persistentConnection: persistentConnection,
+      cancelToken: cancelToken,
+    );
     return CosResponse<GetObjectResult>(
         statusCode: res.statusCode,
         headers: res.headers.map,
@@ -216,6 +197,7 @@ class CosClient {
   }
 
   /// 下载 object file 流式下载大文件
+  /// 续传时 Range 起点须与文件长度一致，范围不符会抛出 [CosDownloadRangeException]
   /// [bucket] 存储桶名称.
   /// [objectKey] COS路径，即文件名称
   Future<CosResponse<GetObjectFileResult>> getObjectFile({
@@ -231,38 +213,19 @@ class CosClient {
     bool deleteOnError = true,
     FileAccessMode fileAccessMode = FileAccessMode.write,
   }) async {
-    headers ??= {};
-    Map<String, String?> finalHeaders = {};
-    Map<String, String?> params = {};
-    for (var key in headers.keys) {
-      if (key.startsWith('response')) {
-        params[key] = headers[key];
-      } else {
-        finalHeaders[key] = headers[key];
-      }
-    }
-    if (finalHeaders.containsKey('versionId')) {
-      params['versionId'] = versionId ?? finalHeaders['versionId'];
-      finalHeaders.remove('versionId');
-    } else {
-      if (null != versionId && versionId.isNotEmpty) {
-        params['versionId'] = versionId;
-      }
-    }
-    headers = finalHeaders;
-    var url = cosConfig.url(bucket: bucket, path: objectKey, sRegion: region);
-    var res = await _sendRequest(
-        method: 'GET',
-        headers: headers,
-        url: url,
-        key: objectKey,
-        responseType: ResponseType.bytes,
-        onReceiveProgress: onReceiveProgress,
-        savePath: saveFile.path,
-        persistentConnection: persistentConnection,
-        cancelToken: cancelToken,
-        deleteOnError: deleteOnError,
-        fileAccessMode: fileAccessMode);
+    final res = await _getObject(
+      bucket: bucket,
+      objectKey: objectKey,
+      region: region,
+      versionId: versionId,
+      headers: headers,
+      onReceiveProgress: onReceiveProgress,
+      persistentConnection: persistentConnection,
+      cancelToken: cancelToken,
+      saveFile: saveFile,
+      deleteOnError: deleteOnError,
+      fileAccessMode: fileAccessMode,
+    );
     return CosResponse<GetObjectFileResult>(
         statusCode: res.statusCode,
         headers: res.headers.map,
@@ -713,6 +676,183 @@ class CosClient {
     return xmlBuilder;
   }
 
+  Future<Response> _getObject({
+    required String bucket,
+    required String objectKey,
+    String? region,
+    String? versionId,
+    Map<String, String?>? headers,
+    ProgressCallback? onReceiveProgress,
+    bool? persistentConnection,
+    CancelToken? cancelToken,
+    File? saveFile,
+    bool deleteOnError = true,
+    FileAccessMode fileAccessMode = FileAccessMode.write,
+  }) {
+    final requestHeaders = <String, String?>{};
+    final query = <String, String?>{};
+    headers?.forEach((name, value) {
+      if (value == null) return;
+      final key = name.toLowerCase();
+      if (key == 'versionid') {
+        versionId ??= value;
+      } else if (key.startsWith('response-')) {
+        query[key] = value;
+      } else {
+        requestHeaders[key] = value;
+      }
+    });
+    if (requestHeaders.containsKey(HttpHeaders.rangeHeader)) {
+      // 续传的偏移量基于原始字节，避免自动解压后断点错位
+      requestHeaders.putIfAbsent(
+          HttpHeaders.acceptEncodingHeader, () => 'identity');
+    }
+    if (versionId?.isNotEmpty == true) query['versionId'] = versionId;
+
+    return _sendRequest(
+      method: 'GET',
+      url: cosConfig.url(bucket: bucket, path: objectKey, sRegion: region),
+      key: objectKey,
+      headers: requestHeaders,
+      query: query,
+      responseType: ResponseType.bytes,
+      onReceiveProgress: onReceiveProgress,
+      persistentConnection: persistentConnection,
+      cancelToken: cancelToken,
+      savePath: saveFile?.path,
+      deleteOnError: deleteOnError,
+      fileAccessMode: fileAccessMode,
+    );
+  }
+
+  Future<Response> _downloadFile(
+    Uri uri,
+    String path,
+    Map<String, String?> headers, {
+    required FileAccessMode fileAccessMode,
+    required bool deleteOnError,
+    ProgressCallback? onReceiveProgress,
+    CancelToken? cancelToken,
+    bool? persistentConnection,
+  }) async {
+    if (cancelToken?.isCancelled == true) throw cancelToken!.cancelError!;
+    // 范围错误时只中止本次请求，不取消调用方共享的令牌
+    final token = CancelToken();
+    cancelToken?.whenCancel.then((error) {
+      if (!token.isCancelled) token.cancel(error.error);
+    });
+
+    final file = File(path);
+    final range = headers[HttpHeaders.rangeHeader];
+    int? status;
+    int? expectedSize;
+    final append = fileAccessMode == FileAccessMode.append;
+    // Dio 在打开文件前回调保存路径，此时可同时检查响应头和本地断点
+    String checkedPath(Headers responseHeaders) {
+      try {
+        if (token.isCancelled) throw token.cancelError!;
+        final offset = append && file.existsSync() ? file.lengthSync() : 0;
+        final length = _validateDownloadRange(
+          status,
+          range,
+          responseHeaders,
+          appendOffset: append ? offset : null,
+        );
+        if (length != null) expectedSize = offset + length;
+        return path;
+      } catch (e) {
+        if (!token.isCancelled) token.cancel(e);
+        rethrow;
+      }
+    }
+
+    final response = await _dio.downloadUri(
+      uri,
+      checkedPath,
+      options: Options(
+        method: 'GET',
+        headers: headers,
+        persistentConnection: persistentConnection,
+        validateStatus: (code) {
+          status = code;
+          return code != null && code >= 200 && code < 300;
+        },
+      ),
+      onReceiveProgress: onReceiveProgress,
+      cancelToken: token,
+      deleteOnError: deleteOnError,
+      fileAccessMode: fileAccessMode,
+    );
+    if (expectedSize != null && file.lengthSync() != expectedSize) {
+      throw CosDownloadRangeException(status, range, '下载文件长度与响应范围不符');
+    }
+    return response;
+  }
+
+  // 返回本次响应应写入的字节数，完整下载允许没有 Content-Length
+  static int? _validateDownloadRange(
+    int? status,
+    String? range,
+    Headers headers, {
+    required int? appendOffset,
+  }) {
+    Never invalid(String message) =>
+        throw CosDownloadRangeException(status, range, message);
+
+    final sizes = headers[HttpHeaders.contentLengthHeader];
+    final length = sizes?.length == 1 ? int.tryParse(sizes!.single) : null;
+    if (sizes != null && (length == null || length < 0)) {
+      invalid('Content-Length 无效');
+    }
+    final ranges = headers[HttpHeaders.contentRangeHeader];
+    if (status == HttpStatus.ok) {
+      if ((appendOffset ?? 0) != 0 ||
+          (range != null && range.toLowerCase() != 'bytes=0-') ||
+          ranges != null) {
+        invalid('不能将完整响应作为分段数据写入');
+      }
+      // 完整响应可能已经由 HttpClient 解压，Content-Length 是线上传输的长度
+      final encoding = headers.value(HttpHeaders.contentEncodingHeader);
+      return encoding == null || encoding.toLowerCase() == 'identity'
+          ? length
+          : null;
+    }
+
+    final request = RegExp(r'^bytes=(\d*)-(\d*)$', caseSensitive: false)
+        .firstMatch(range ?? '');
+    final result = RegExp(r'^bytes (\d+)-(\d+)/(\d+)$', caseSensitive: false)
+        .firstMatch(ranges?.length == 1 ? ranges!.single.trim() : '');
+    if (status != HttpStatus.partialContent ||
+        request == null ||
+        result == null) {
+      invalid('分段下载需要 206 响应和有效的 Content-Range');
+    }
+
+    int number(String value) => int.tryParse(value) ?? invalid('字节范围无效');
+    final start = number(result[1]!);
+    final end = number(result[2]!);
+    final total = number(result[3]!);
+    if (end < start ||
+        end >= total ||
+        (length != null && length != end - start + 1)) {
+      invalid('Content-Range 与响应长度不符');
+    }
+    final first = request[1]!;
+    final last = request[2]!;
+    final requestedStart =
+        first.isEmpty ? (total - number(last)).clamp(0, total) : number(first);
+    final requestedEnd = first.isEmpty || last.isEmpty
+        ? total - 1
+        : number(last).clamp(0, total - 1);
+    if (start != requestedStart || end != requestedEnd) {
+      invalid('Content-Range 与请求范围不符');
+    }
+    if (appendOffset != null && appendOffset != start) {
+      invalid('本地文件长度与续传起点不符');
+    }
+    return end - start + 1;
+  }
+
   /// http request
   Future<Response> _sendRequest(
       {String? key,
@@ -731,10 +871,13 @@ class CosClient {
       FileAccessMode fileAccessMode = FileAccessMode.write}) async {
     query ??= {};
     Log.d('request query---$query');
-    String sQuery = query.isNotEmpty
-        ? query.keys.map((key) => '$key=${query![key]}').join('&')
-        : '';
-    Uri uri = Uri.parse('$url${sQuery.isNotEmpty ? '?' : ''}$sQuery');
+    final encodedQuery = query.entries.map((entry) {
+      final name = Uri.encodeComponent(entry.key);
+      final value = Uri.encodeComponent(entry.value ?? '');
+      return '$name=$value';
+    }).join('&');
+    final uri =
+        Uri.parse(url).replace(query: query.isEmpty ? null : encodedQuery);
     headers ??= {};
     headers[HttpHeaders.hostHeader] = uri.host;
     if (null != cosConfig.token && cosConfig.token!.isNotEmpty) {
@@ -766,23 +909,21 @@ class CosClient {
             onReceiveProgress: onReceiveProgress,
             cancelToken: cancelToken);
       } else {
-        response = await _dio.downloadUri(uri, savePath,
-            data: stream ?? data,
-            options: Options(
-                method: method,
-                headers: headers,
-                responseType: responseType,
-                persistentConnection: persistentConnection,
-                contentType: headers[HttpHeaders.contentTypeHeader]),
-            onReceiveProgress: onReceiveProgress,
-            cancelToken: cancelToken,
-            deleteOnError: deleteOnError,
-            fileAccessMode: fileAccessMode);
+        response = await _downloadFile(
+          uri,
+          savePath,
+          headers,
+          onReceiveProgress: onReceiveProgress,
+          persistentConnection: persistentConnection,
+          cancelToken: cancelToken,
+          deleteOnError: deleteOnError,
+          fileAccessMode: fileAccessMode,
+        );
       }
     } on DioException catch (e) {
       var res = e.response;
       Map<String, dynamic> message = {};
-      if (null == res) throw StateError(e.toString());
+      if (res == null || e.type != DioExceptionType.badResponse) rethrow;
       if (HttpStatus.notFound == res.statusCode && method == 'HEAD') {
         message['code'] = 'NoSuchResource';
         message['message'] = 'The Resource You Head Not Exist';
@@ -794,20 +935,23 @@ class CosClient {
             method: method, statusCode: res.statusCode, message: message);
       }
       var data = res.data;
-      if (null != data) {
-        Log.d('sendRequest err data $data');
-        if (data is String &&
-            data.isNotEmpty &&
-            data.contains('<') &&
-            data.contains('>')) {
-          var xml = XmlDocument.parse(data);
-          message['Code'] = xml.rootElement.getElement('Code')?.innerText;
-          message['Message'] = xml.rootElement.getElement('Message')?.innerText;
-          message['Resource'] =
-              xml.rootElement.getElement('Resource')?.innerText;
-          message['RequestId'] =
-              xml.rootElement.getElement('RequestId')?.innerText;
-          message['TraceId'] = xml.rootElement.getElement('TraceId')?.innerText;
+      if (data is List<int>) {
+        data = convert.utf8.decode(data, allowMalformed: true);
+      }
+      if (data is String && data.trimLeft().startsWith('<')) {
+        try {
+          final root = XmlDocument.parse(data).rootElement;
+          for (final name in [
+            'Code',
+            'Message',
+            'Resource',
+            'RequestId',
+            'TraceId'
+          ]) {
+            message[name] = root.getElement(name)?.innerText;
+          }
+        } on XmlException {
+          // 不完整的错误响应仍保留 HTTP 状态码
         }
       }
       throw CosServiceError(
